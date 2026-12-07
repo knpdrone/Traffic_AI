@@ -1,3 +1,4 @@
+// v3: model pieces are searched in app/model_parts and in the repository folder "model"
 import java.security.MessageDigest
 
 plugins {
@@ -79,20 +80,35 @@ fun sha256Of(f: File): String {
 }
 
 val assembleModels = tasks.register("assembleModels") {
-    val partsDir = projectDir.resolve("model_parts")
+    // Looks for the model pieces in app/model_parts, then model/ and model_parts/ in the repository root.
+    // Accepts both names: <model>.onnx.piece01.. and <model>.onnx.part1.. ; the first set that joins to the
+    // exact original (SHA-256) is used.
+    val searchDirs = listOf(
+        projectDir.resolve("model_parts"),
+        rootProject.projectDir.resolve("model"),
+        rootProject.projectDir.resolve("model_parts"),
+    )
     val outDir = projectDir.resolve("src/main/assets/models")
     doLast {
         outDir.mkdirs()
         for ((name, expected) in modelSha256) {
             val target = outDir.resolve(name)
             if (target.exists() && sha256Of(target) == expected) continue
-            val pieces = partsDir.listFiles { f -> f.name.startsWith("$name.part") }?.sortedBy { it.name }.orEmpty()
-            if (pieces.isEmpty()) throw GradleException(
-                "Model file pieces for $name are missing. Copy ${name}.part1 and ${name}.part2 into app/model_parts/ (see README)."
+            var done = false
+            for (dir in searchDirs) for (kind in listOf("piece", "part")) {
+                if (done) break
+                val pat = Regex("^" + Regex.escape(name) + "\\." + kind + "(\\d+)$")
+                val pieces = dir.listFiles().orEmpty().filter { pat.matches(it.name) }
+                    .sortedBy { pat.matchEntire(it.name)!!.groupValues[1].toInt() }
+                if (pieces.isEmpty()) continue
+                val tmp = File(target.path + ".tmp")
+                tmp.outputStream().use { o -> pieces.forEach { p -> p.inputStream().use { it.copyTo(o) } } }
+                if (sha256Of(tmp) == expected) { target.delete(); tmp.renameTo(target); done = true } else tmp.delete()
+            }
+            if (!done) throw GradleException(
+                "Could not build model $name from its pieces. Looked in: " + searchDirs.joinToString { it.path } +
+                    ". Upload ${name}.part1 + part2 (or piece01..04) into the repository folder 'model' or 'app/model_parts'."
             )
-            target.outputStream().use { o -> pieces.forEach { p -> p.inputStream().use { it.copyTo(o) } } }
-            val got = sha256Of(target)
-            if (got != expected) { target.delete(); throw GradleException("Model $name is corrupt after joining its pieces (sha256 $got). Re-upload all ${name}.part* files.") }
         }
     }
 }
